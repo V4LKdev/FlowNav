@@ -1,0 +1,20 @@
+{
+  "FileVersion": 3,
+  "Version": 2,
+  "VersionName": "0.2-Assets",
+  "FriendlyName": "Flow Navigation Mass",
+  "Description": "Optional shared-field Mass movement demonstration.",
+  "Category": "AI",
+  "EnabledByDefault": false,
+  "CanContainContent": true,
+  "IsExperimentalVersion": true,
+  "SupportedTargetPlatforms": ["Linux"],
+  "Modules": [
+    {"Name": "FlowNavigationMass", "Type": "Runtime", "LoadingPhase": "Default"},
+    {"Name": "FlowNavigationMassEditor", "Type": "Editor", "LoadingPhase": "PostEngineInit"}
+  ],
+  "Plugins": [
+    {"Name": "FlowNavigation", "Enabled": true},
+    {"Name": "MassGameplay", "Enabled": true}
+  ]
+}

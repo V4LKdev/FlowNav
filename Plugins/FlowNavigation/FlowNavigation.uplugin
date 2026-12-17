@@ -1,0 +1,34 @@
+{
+  "FileVersion": 3,
+  "Version": 13,
+  "VersionName": "0.7.0",
+  "FriendlyName": "Flow Navigation",
+  "Description": "Portable CPU flow navigation with native Unreal authoring and development visualization.",
+  "Category": "AI",
+  "CanContainContent": true,
+  "EnabledByDefault": false,
+  "SupportedTargetPlatforms": [
+    "Linux"
+  ],
+  "Modules": [
+    {
+      "Name": "FlowNavigationRuntime",
+      "Type": "Runtime",
+      "LoadingPhase": "Default"
+    },
+    {
+      "Name": "FlowNavigationDebug",
+      "Type": "DeveloperTool",
+      "LoadingPhase": "PostConfigInit",
+      "TargetConfigurationDenyList": [
+        "Shipping",
+        "Test"
+      ]
+    },
+    {
+      "Name": "FlowNavigationEditor",
+      "Type": "Editor",
+      "LoadingPhase": "PostEngineInit"
+    }
+  ]
+}

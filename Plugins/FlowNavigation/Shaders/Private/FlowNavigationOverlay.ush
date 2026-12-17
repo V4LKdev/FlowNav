@@ -1,0 +1,209 @@
+#ifndef FLOW_NAVIGATION_OVERLAY_USH
+#define FLOW_NAVIGATION_OVERLAY_USH
+
+// Packed status contract mirrors Private/FlowNavigationOverlayData.h.
+static const uint FN_DOMAIN_SHIFT = 4u;
+static const uint FN_FIELD_MASK = (1u << FN_DOMAIN_SHIFT) - 1u;
+static const uint FN_DOMAIN_FREE = 0u;
+static const uint FN_DOMAIN_BLOCKED = 1u;
+static const uint FN_FIELD_GUIDANCE = 0u;
+static const uint FN_FIELD_ARRIVED = 1u;
+static const uint FN_FIELD_BLOCKED = 2u;
+static const uint FN_FIELD_UNREACHABLE = 3u;
+
+// Material-only helper. CellUV follows domain +X/+Y. AtlasUV is constant at
+// each cell's RGBA16F texel centre. Numeric data is never linearly filtered.
+float3 FN_Linear(float3 Color)
+{
+    Color /= 255.0;
+    return lerp(Color / 12.92, pow((Color + 0.055) / 1.055, 2.4), step(0.04045, Color));
+}
+
+float4 FN_DomainColor(uint Class, bool Current)
+{
+    if (Current)
+    {
+        if (Class == FN_DOMAIN_FREE) return float4(FN_Linear(float3(35,185,85)), 175.0/255.0);
+        if (Class == FN_DOMAIN_BLOCKED) return float4(FN_Linear(float3(220,50,50)), 175.0/255.0);
+        return float4(FN_Linear(float3(235,165,35)), 185.0/255.0);
+    }
+    if (Class == FN_DOMAIN_FREE) return float4(FN_Linear(float3(110,95,155)), 150.0/255.0);
+    if (Class == FN_DOMAIN_BLOCKED) return float4(FN_Linear(float3(155,85,130)), 150.0/255.0);
+    return float4(FN_Linear(float3(165,130,155)), 150.0/255.0);
+}
+
+float3 FN_TravelTimeColor(float Cost)
+{
+    // Travel time is already normalized against one request-wide scale on the
+    // CPU. Stretch the near-goal range without deriving any per-tile extrema.
+    float T = sqrt(saturate(Cost));
+    float3 Near = FN_Linear(float3(255, 218, 96));
+    float3 Orange = FN_Linear(float3(233, 103, 54));
+    float3 Violet = FN_Linear(float3(140, 56, 150));
+    float3 Blue = FN_Linear(float3(51, 90, 181));
+    float3 Far = FN_Linear(float3(22, 31, 73));
+    float4 PaletteWeight = saturate(T * 4.0 - float4(0.0, 1.0, 2.0, 3.0));
+    return Near + (Orange - Near) * PaletteWeight.x + (Violet - Orange) * PaletteWeight.y
+        + (Blue - Violet) * PaletteWeight.z + (Far - Blue) * PaletteWeight.w;
+}
+
+float4 FN_FieldColor(float Cost, uint Status)
+{
+    if (Status == FN_FIELD_ARRIVED) return float4(FN_Linear(float3(255, 250, 185)), 1.0);
+    if (Status == FN_FIELD_BLOCKED) return float4(FN_Linear(float3(26, 31, 41)), 0.8);
+    if (Status == FN_FIELD_UNREACHABLE) return float4(FN_Linear(float3(91, 75, 108)), 0.58);
+    return float4(FN_TravelTimeColor(Cost), 0.86);
+}
+
+// Fold to the nearest analytic edge, then sample only the left half of the
+// reusable 8/512 rim. The opposite rim can never wrap into an interior cell.
+float FN_GridMask(Texture2D Rim, SamplerState RimSampler, uint2 Cell, float2 CellUV,
+    uint2 Size, float2 Dx, float2 Dy, uint Stride, float WidthPixels)
+{
+    // Reduce the integer coordinate before adding the local fraction. Even
+    // million-cell corridors retain full cell-local precision.
+    float2 Phase = float2(Cell % Stride) + CellUV;
+    float2 Distance = min(Phase, float(Stride) - Phase);
+    float2 Signs = float2(Phase.x < Stride * 0.5 ? 1.0 : -1.0, Phase.y < Stride * 0.5 ? 1.0 : -1.0);
+    // A final partial major block still has a visible outer domain boundary.
+    if (Cell.x == 0u && CellUV.x < Distance.x) { Distance.x = CellUV.x; Signs.x = 1.0; }
+    if (Cell.y == 0u && CellUV.y < Distance.y) { Distance.y = CellUV.y; Signs.y = 1.0; }
+    if (Cell.x + 1u == Size.x && 1.0 - CellUV.x < Distance.x) { Distance.x = 1.0 - CellUV.x; Signs.x = -1.0; }
+    if (Cell.y + 1u == Size.y && 1.0 - CellUV.y < Distance.y) { Distance.y = 1.0 - CellUV.y; Signs.y = -1.0; }
+    bool UseX = Distance.x <= Distance.y;
+    float EdgeDistance = UseX ? Distance.x : Distance.y;
+    float Sign = UseX ? Signs.x : Signs.y;
+    float EdgeDx = (UseX ? Dx.x : Dx.y) * Sign;
+    float EdgeDy = (UseX ? Dy.x : Dy.y) * Sign;
+    float PixelFootprint = max(length(float2(EdgeDx, EdgeDy)), 1.e-6);
+    float HalfWidth = max(WidthPixels, 0.25) * 0.5 * PixelFootprint;
+    const float RimBand = 8.0 / 512.0;
+    float Remap = RimBand / HalfWidth;
+    float RimU = min(EdgeDistance * Remap, 0.5);
+    // Explicit gradients preserve filtering through frac/folds and status
+    // masks. At the clamped interior centre the texture is entirely black.
+    float InRemap = EdgeDistance * Remap < 0.5 ? 1.0 : 0.0;
+    return Texture2DSampleGrad(Rim, RimSampler, float2(RimU, 0.5),
+        float2(EdgeDx * Remap * InRemap, 0), float2(EdgeDy * Remap * InRemap, 0)).r;
+}
+
+void FN_Over(inout float3 Premultiplied, inout float Alpha, float3 Color, float Coverage)
+{
+    Coverage = saturate(Coverage);
+    Premultiplied = Premultiplied * (1.0 - Coverage) + Color * Coverage;
+    Alpha = Alpha + Coverage * (1.0 - Alpha);
+}
+
+float4 FN_Overlay(float2 CellUV, float2 AtlasUV,
+    Texture2D OverlayData, SamplerState OverlayDataSampler,
+    Texture2D ArrowMask, SamplerState ArrowMaskSampler,
+    Texture2D RimMask, SamplerState RimMaskSampler,
+    float4 Domain, float FieldReady, float DomainCurrent, float4 View, float4 Style, float4 Lod)
+{
+    // Derivatives precede all field/status/visibility masks. In particular,
+    // terminal/blocked neighbouring cells cannot poison a guidance stencil.
+    float2 Dx = ddx(CellUV);
+    float2 Dy = ddy(CellUV);
+    float2 AxisFootprint = float2(length(float2(Dx.x, Dy.x)), length(float2(Dx.y, Dy.y)));
+    float CellPixels = rcp(max(max(AxisFootprint.x, AxisFootprint.y), 1.e-6));
+    float4 Data = Texture2DSampleLevel(OverlayData, OverlayDataSampler, AtlasUV, 0);
+    uint Flags = (uint)round(max(Data.a, 0.0));
+    uint Class = Flags >> FN_DOMAIN_SHIFT;
+    uint Status = Flags & FN_FIELD_MASK;
+    bool Current = DomainCurrent > 0.5;
+    bool Ready = FieldReady > 0.5 && Current && Status <= FN_FIELD_UNREACHABLE;
+    uint Mode = (uint)round(clamp(View.x, 0.0, 2.0));
+
+    float2 AtlasCell = floor(AtlasUV * max(Domain.zw, 1.0));
+    float LinearCell = AtlasCell.y * max(Domain.z, 1.0) + AtlasCell.x;
+    float Width = max(Domain.x, 1.0);
+    uint2 Cell = uint2(fmod(LinearCell, Width), floor(LinearCell / Width));
+    float GridMask = 0;
+    [branch] if (View.y > 0.5 && CellPixels > 1.5)
+    {
+        uint2 Size = uint2(max(Domain.xy, 1.0));
+        float Major8 = FN_GridMask(RimMask, RimMaskSampler, Cell, CellUV, Size, Dx, Dy, 8u, Style.w);
+        float Major4 = 0;
+        float Minor = 0;
+        [branch] if (CellPixels > 6.0)
+            Major4 = FN_GridMask(RimMask, RimMaskSampler, Cell, CellUV, Size, Dx, Dy, 4u, Style.w) * smoothstep(6.0, 12.0, CellPixels);
+        [branch] if (CellPixels > 18.0)
+            Minor = FN_GridMask(RimMask, RimMaskSampler, Cell, CellUV, Size, Dx, Dy, 1u, Style.w) * smoothstep(18.0, 24.0, CellPixels);
+        GridMask = max(Major8, max(Major4, Minor)) * smoothstep(1.5, 3.0, CellPixels);
+    }
+
+    // Sample one representative cell per display block. The glyph can span
+    // multiple cells at distance, while near views still show per-cell flow.
+    float Start = max(Lod.x, 1.0) * 0.5;
+    // View.z is a uniform width in pixels (zero hides arrows). Local
+    // derivatives still filter and fade the ink, but cannot split a glyph.
+    uint Stride = View.z >= Start ? 1u : View.z >= Start * 0.5 ? 2u : View.z >= Start * 0.25 ? 4u :
+        View.z >= Start * 0.125 ? 8u : View.z >= Start * 0.0625 ? 16u : 32u;
+    float3 Ink = 0;
+    float Inner = 0;
+    float Outer = 0;
+    float ArrowCoverage = 0;
+    [branch] if (Mode == 2u && View.z > 0.5 && Ready && Class == FN_DOMAIN_FREE
+        && Status == FN_FIELD_GUIDANCE && CellPixels * Stride > 9.0)
+    {
+        uint2 Block = Cell / Stride * Stride;
+        uint2 BlockSize = min(uint2(Stride, Stride), uint2(Domain.xy) - Block);
+        uint2 CenterCell = Block + BlockSize / 2u;
+        uint AtlasIndex = CenterCell.y * (uint)Domain.x + CenterCell.x;
+        uint AtlasWidth = (uint)Domain.z;
+        float2 AnchorUV = (float2(AtlasIndex % AtlasWidth, AtlasIndex / AtlasWidth) + 0.5) / Domain.zw;
+        float4 Arrow = Texture2DSampleLevel(OverlayData, OverlayDataSampler, AnchorUV, 0);
+        float LengthSquared = dot(Arrow.gb, Arrow.gb);
+        uint ArrowFlags = (uint)round(Arrow.a);
+        if (ArrowFlags == 0u && LengthSquared > 1.e-12)
+        {
+            float2 Direction = Arrow.gb * rsqrt(LengthSquared);
+            float2 Side = float2(-Direction.y, Direction.x);
+            float ArrowScale = max(Style.z, 0.05) * min(BlockSize.x, BlockSize.y);
+            float2 Offset = float2(Cell - Block) + CellUV - float2(BlockSize) * 0.5;
+            float2 GlyphUV = float2(dot(Offset, Direction), -dot(Offset, Side)) / ArrowScale + 0.5;
+            float2 GlyphDx = float2(dot(Dx, Direction), -dot(Dx, Side)) / ArrowScale;
+            float2 GlyphDy = float2(dot(Dy, Direction), -dot(Dy, Side)) / ArrowScale;
+            [branch] if (all(GlyphUV >= 0.0) && all(GlyphUV <= 1.0))
+            {
+                Inner = Texture2DSampleGrad(ArrowMask, ArrowMaskSampler, GlyphUV, GlyphDx, GlyphDy).r;
+                float2 OutlineDx = GlyphDx * max(Lod.w, 0.0);
+                float2 OutlineDy = GlyphDy * max(Lod.w, 0.0);
+                Outer = Inner;
+                Outer = max(Outer, Texture2DSampleGrad(ArrowMask, ArrowMaskSampler, GlyphUV + OutlineDx, GlyphDx, GlyphDy).r);
+                Outer = max(Outer, Texture2DSampleGrad(ArrowMask, ArrowMaskSampler, GlyphUV - OutlineDx, GlyphDx, GlyphDy).r);
+                Outer = max(Outer, Texture2DSampleGrad(ArrowMask, ArrowMaskSampler, GlyphUV + OutlineDy, GlyphDx, GlyphDy).r);
+                Outer = max(Outer, Texture2DSampleGrad(ArrowMask, ArrowMaskSampler, GlyphUV - OutlineDy, GlyphDx, GlyphDy).r);
+                // Both hue and orientation come from the same resident cell.
+                // Lift dark blues and add one stop for thin glyphs against
+                // sunlit ground. The relative channel values preserve hue.
+                Ink = FN_TravelTimeColor(Arrow.r);
+                Ink *= 2.0 * rsqrt(max(max(Ink.r, Ink.g), max(Ink.b, 0.01)));
+                ArrowCoverage = smoothstep(9.0, 16.0, CellPixels * min(BlockSize.x, BlockSize.y));
+            }
+        }
+    }
+
+    // Directions leaves the terrain between glyphs completely clear.
+    float4 Fill = 0;
+    if (Mode == 0u) Fill = FN_DomainColor(Class, Current);
+    else if (Mode == 1u && Ready) Fill = FN_FieldColor(Data.r, Status);
+    float3 Color = Fill.rgb * Fill.a;
+    float Alpha = Fill.a;
+    FN_Over(Color, Alpha, FN_Linear(float3(15,20,30)), GridMask * (Mode == 1u ? 0.16 : 0.36));
+    FN_Over(Color, Alpha, FN_Linear(float3(15,20,30)), Outer * ArrowCoverage);
+    FN_Over(Color, Alpha, Ink, Inner * ArrowCoverage);
+    if (View.w > 0.5)
+    {
+        // Boundaries come from the actual tile mesh (also for partial tiles),
+        // so adjacent edges share XY and follow prepared terrain in Z.
+        float2 Edge = min(float2(Cell) + CellUV, Domain.xy - float2(Cell) - CellUV);
+        float PixelsToEdge = min(Edge.x / max(AxisFootprint.x, 1.e-6),
+                                 Edge.y / max(AxisFootprint.y, 1.e-6));
+        FN_Over(Color, Alpha, FN_Linear(float3(15, 20, 30)), 0.9 * (1.0 - smoothstep(1.1, 2.3, PixelsToEdge)));
+        FN_Over(Color, Alpha, FN_Linear(float3(168, 219, 255)), 1.0 - smoothstep(0.35, 1.2, PixelsToEdge));
+    }
+    return float4(Color / max(Alpha, 1.e-6), saturate(Alpha * max(Style.x, 0.0)));
+}
+
+#endif
